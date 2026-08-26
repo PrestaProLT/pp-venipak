@@ -10,28 +10,46 @@ use Carrier;
 use Configuration;
 use Country;
 use Db;
+use PrestaShop\Module\PPVenipak\Api\VenipakApiClient;
+use PrestaShop\Module\PPVenipak\Carrier\TerminalSync;
+use Tools;
 use Validate;
 
 trait CheckoutHooks
 {
     /**
      * actionFrontControllerSetMedia hook
-     * Registers the pickup-point selector JS + CSS on checkout pages so the
-     * map, search and terminal list inside displayCarrierExtraContent_pickup
-     * actually work. Loads on order / checkout / order-opc front controllers
-     * only — no point shipping it to product pages.
+     *
+     * Registers the pickup-point selector JS + CSS, plus the bundled Leaflet
+     * build, on checkout pages. The page test lives in
+     * AbstractPPCarrier::isCheckoutContext(): matching php_self against a
+     * fixed list missed every one-page-checkout module, because a
+     * ModuleFrontController leaves php_self null. The markup itself no longer
+     * depends on these assets — the terminal list is rendered server-side --
+     * so a miss here now costs the map, not the selector.
      */
     public function hookActionFrontControllerSetMedia(): void
     {
         $controller = $this->context->controller ?? null;
-        if (!$controller) {
+
+        if (!$this->isCheckoutContext($controller)) {
             return;
         }
 
-        $page = $controller->php_self ?? '';
-        if (!in_array($page, ['order', 'checkout', 'order-opc'], true)) {
-            return;
-        }
+        // Leaflet is bundled rather than pulled from unpkg.com at runtime: a
+        // CDN fetch dies silently behind a shop's Content-Security-Policy or
+        // restricted egress, and took the map down with it.
+        $controller->registerStylesheet(
+            'modules-ppvenipak-leaflet',
+            'modules/ppvenipak/views/css/lib/leaflet.css',
+            ['priority' => 190]
+        );
+
+        $controller->registerJavascript(
+            'modules-ppvenipak-leaflet',
+            'modules/ppvenipak/views/js/lib/leaflet.js',
+            ['priority' => 190]
+        );
 
         $controller->registerStylesheet(
             'modules-ppvenipak-checkout',
@@ -119,13 +137,12 @@ trait CheckoutHooks
      */
     public function hookDisplayCarrierExtraContent(array $params): string
     {
-        $carrierId = (int) ($params['carrier']['id'] ?? 0);
+        $carrier = is_array($params['carrier'] ?? null) ? $params['carrier'] : [];
 
-        if (!$this->isOwnCarrier($carrierId)) {
-            return '';
-        }
-
-        $carrierKey = $this->getCarrierKey($carrierId);
+        // Resolved through the shared helper so the module also answers
+        // checkouts that hand over `id_carrier` / `id_reference` instead of
+        // core's presented-Carrier `id`.
+        $carrierKey = $this->getCarrierKeyFromHookParams($carrier);
 
         if ($carrierKey === 'pickup') {
             return $this->renderPickupSelector($params);
@@ -198,6 +215,8 @@ trait CheckoutHooks
 
     private function renderPickupSelector(array $params): string
     {
+        $carrier = is_array($params['carrier'] ?? null) ? $params['carrier'] : [];
+
         // Get cart delivery address country
         $cart = $this->context->cart;
         $address = new Address($cart->id_address_delivery);
@@ -210,14 +229,25 @@ trait CheckoutHooks
         // Build AJAX URL
         $ajaxUrl = $this->context->link->getModuleLink('ppvenipak', 'ajax', [], true);
 
-        // Assign Smarty vars and render
+        // Terminals are resolved here, server-side, and rendered into the
+        // template. Previously the template shipped an empty container and the
+        // browser fetched the list over AJAX — which meant a blocked asset, a
+        // checkout that never ran our JS, or an unreachable module route all
+        // produced the same thing on screen: nothing at all.
+        $terminals = $this->getCheckoutTerminals((string) $countryCode);
+
         $this->context->smarty->assign([
             'ppvenipak_ajax_url' => $ajaxUrl,
             'ppvenipak_country_code' => $countryCode,
             'ppvenipak_postcode' => trim((string) $address->postcode),
             'ppvenipak_selected_terminal' => $selectedTerminal,
-            'ppvenipak_carrier_id' => (int) ($params['carrier']['id'] ?? 0),
+            'ppvenipak_carrier_id' => (int) ($carrier['id'] ?? $carrier['id_carrier'] ?? 0),
             'ppvenipak_i18n' => json_encode($this->getFrontI18n()),
+            'ppvenipak_terminals_by_city' => $this->groupTerminalsByCity($terminals),
+            'ppvenipak_terminals_json' => json_encode(
+                array_values($terminals),
+                JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+            ),
         ]);
 
         return $this->context->smarty->fetch(
@@ -321,6 +351,221 @@ trait CheckoutHooks
         return $this->context->smarty->fetch(
             'module:ppvenipak/views/templates/hook/displayCarrierExtraContent_courier.tpl'
         );
+    }
+
+    /**
+     * actionValidateStepComplete hook
+     *
+     * The JS picker commits a terminal through the module's ajax controller,
+     * but the server-rendered <select> is a plain form field: without this the
+     * choice made when our JS never ran would be silently dropped. Runs on the
+     * delivery step, before anything reads the stored terminal.
+     *
+     * @param array<string, mixed> $params
+     *
+     * @return bool
+     */
+    public function hookActionValidateStepComplete(array $params)
+    {
+        if (!isset($params['step_name']) || $params['step_name'] !== 'delivery') {
+            return true;
+        }
+
+        $cart = $this->context->cart;
+
+        if ($cart !== null && Validate::isLoadedObject($cart)) {
+            $this->captureSubmittedTerminal($cart);
+        }
+
+        return true;
+    }
+
+    /**
+     * Terminals to render into the checkout, for one country.
+     *
+     * Reads the locally synced table first. When that comes back empty the
+     * table has simply never been populated — a fresh install where the
+     * maintenance cron was never wired up and nobody pressed "Sync" in the
+     * back office. Rather than showing an empty picker, pull once from the API
+     * and retry; the attempt is throttled so a persistently failing or
+     * unconfigured API cannot turn every checkout render into an HTTP call.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function getCheckoutTerminals(string $countryCode): array
+    {
+        if ($countryCode === '') {
+            return [];
+        }
+
+        try {
+            $sync = new TerminalSync(new VenipakApiClient());
+            $terminals = $sync->getTerminals($countryCode);
+
+            if (empty($terminals) && $this->shouldAttemptTerminalAutoSync($countryCode)) {
+                $sync->syncCountry($countryCode);
+                $terminals = $sync->getTerminals($countryCode);
+            }
+
+            if (empty($terminals)) {
+                return [];
+            }
+
+            $cart = $this->context->cart;
+            if ($cart !== null && Validate::isLoadedObject($cart)) {
+                $terminals = $sync->filterByConstraints(
+                    $terminals,
+                    (float) $cart->getTotalWeight(),
+                    $this->getCartProductDimensions($cart)
+                );
+            }
+
+            return is_array($terminals) ? $terminals : [];
+        } catch (\Throwable $e) {
+            // Never let a shipping API outage take the checkout down with it.
+            \PrestaShopLogger::addLog(
+                'ppvenipak: could not load pickup terminals for ' . $countryCode . ' - ' . $e->getMessage(),
+                2
+            );
+
+            return [];
+        }
+    }
+
+    /**
+     * Rate-limit the empty-table recovery sync to once every 15 minutes per
+     * country, tracked globally so sibling shops share the cooldown.
+     */
+    private function shouldAttemptTerminalAutoSync(string $countryCode): bool
+    {
+        $key = 'PPVENIPAK_TSYNC_' . strtoupper(preg_replace('/[^A-Z]/i', '', $countryCode));
+        $last = (int) Configuration::getGlobalValue($key);
+
+        if ($last > 0 && (time() - $last) < 900) {
+            return false;
+        }
+
+        Configuration::updateGlobalValue($key, (string) time());
+
+        return true;
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $terminals
+     *
+     * @return array<string, array<int, array<string, mixed>>>
+     */
+    private function groupTerminalsByCity(array $terminals): array
+    {
+        $grouped = [];
+
+        foreach ($terminals as $terminal) {
+            $city = trim((string) ($terminal['city'] ?? ''));
+            if ($city === '') {
+                $city = '-';
+            }
+            $grouped[$city][] = $terminal;
+        }
+
+        ksort($grouped, SORT_NATURAL | SORT_FLAG_CASE);
+
+        return $grouped;
+    }
+
+    /**
+     * @return array<int, array<string, float|int>>
+     */
+    private function getCartProductDimensions(Cart $cart): array
+    {
+        $products = $cart->getProducts();
+
+        if (!is_array($products)) {
+            return [];
+        }
+
+        $dimensions = [];
+        foreach ($products as $product) {
+            $dimensions[] = [
+                'width' => (float) ($product['width'] ?? 0),
+                'height' => (float) ($product['height'] ?? 0),
+                'depth' => (float) ($product['depth'] ?? 0),
+                'quantity' => (int) ($product['cart_quantity'] ?? 1),
+            ];
+        }
+
+        return $dimensions;
+    }
+
+    /**
+     * Persist a terminal id submitted with the delivery step. Writes the same
+     * columns as the ajax controller's saveTerminal action.
+     */
+    private function captureSubmittedTerminal(Cart $cart): void
+    {
+        // The JS picker writes the hidden `ppvenipak_terminal_id` input; the
+        // server-rendered <select> posts `ppvenipak_terminal_select`. Whichever
+        // arrives filled is the customer's choice.
+        $terminalId = (int) Tools::getValue('ppvenipak_terminal_id', 0);
+
+        if ($terminalId <= 0) {
+            $terminalId = (int) Tools::getValue('ppvenipak_terminal_select', 0);
+        }
+
+        if ($terminalId <= 0) {
+            return;
+        }
+
+        try {
+            $terminal = (new TerminalSync(new VenipakApiClient()))->getTerminalById($terminalId);
+        } catch (\Throwable $e) {
+            return;
+        }
+
+        if ($terminal === null) {
+            return;
+        }
+
+        $terminalInfo = json_encode([
+            'name' => $terminal['name'],
+            'code' => $terminal['code'],
+            'display_name' => $terminal['display_name'],
+            'address' => $terminal['address'],
+            'city' => $terminal['city'],
+            'zip' => $terminal['zip'],
+            'country_code' => $terminal['country_code'],
+            'cod_enabled' => (int) $terminal['cod_enabled'],
+            'terminal_type' => (int) $terminal['terminal_type'],
+        ], JSON_UNESCAPED_UNICODE);
+
+        $db = Db::getInstance();
+        $table = bqSQL('ppvenipak_order');
+        $now = date('Y-m-d H:i:s');
+
+        $existing = (int) $db->getValue(
+            'SELECT `id_ppvenipak_order` FROM `' . _DB_PREFIX_ . $table . '`
+             WHERE `id_cart` = ' . (int) $cart->id
+        );
+
+        if ($existing > 0) {
+            $db->update($table, [
+                'terminal_id' => $terminalId,
+                'terminal_info' => pSQL((string) $terminalInfo),
+                'country_code' => pSQL((string) $terminal['country_code']),
+                'date_upd' => pSQL($now),
+            ], '`id_ppvenipak_order` = ' . $existing);
+
+            return;
+        }
+
+        $db->insert($table, [
+            'id_cart' => (int) $cart->id,
+            'terminal_id' => $terminalId,
+            'terminal_info' => pSQL((string) $terminalInfo),
+            'country_code' => pSQL((string) $terminal['country_code']),
+            'status' => 'new',
+            'date_add' => pSQL($now),
+            'date_upd' => pSQL($now),
+        ]);
     }
 
     private function getSelectedTerminal(int $idCart): ?array

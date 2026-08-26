@@ -1,4 +1,5 @@
 <div class="ppvenipak-pickup"
+     data-has-server-list="{if $ppvenipak_terminals_by_city}1{else}0{/if}"
      data-ajax-url="{$ppvenipak_ajax_url}"
      data-country="{$ppvenipak_country_code}"
      data-postcode="{$ppvenipak_postcode|escape:'html':'UTF-8'}"
@@ -32,6 +33,35 @@
             {l s='Change' d='Modules.Ppvenipak.Shop' mod='ppvenipak'}
         </button>
     </div>
+
+    {* Baseline picker: a real, server-rendered form control listing every
+       pickup point. This is what makes the selector visible no matter what
+       happens afterwards — blocked assets, a checkout that never runs our JS,
+       an unreachable module route. checkout.js hides and disables it once the
+       map + filterable list below have initialised. *}
+    {if $ppvenipak_terminals_by_city}
+        <div class="ppvenipak-pickup__basic js-ppvenipak-basic"{if $ppvenipak_selected_terminal} style="display:none"{/if}>
+            <label class="ppvenipak-pickup__basic-label" for="ppvenipak-terminal-select">
+                {l s='Select a pickup point' d='Modules.Ppvenipak.Shop' mod='ppvenipak'}
+            </label>
+            <select id="ppvenipak-terminal-select"
+                    name="ppvenipak_terminal_select"
+                    class="ppvenipak-pickup__basic-select js-ppvenipak-basic-select">
+                <option value="">{l s='Select a pickup point' d='Modules.Ppvenipak.Shop' mod='ppvenipak'}</option>
+                {foreach $ppvenipak_terminals_by_city as $city => $cityTerminals}
+                    <optgroup label="{$city|escape:'html':'UTF-8'}">
+                        {foreach $cityTerminals as $terminal}
+                            <option value="{$terminal.terminal_id|escape:'html':'UTF-8'}"{if $ppvenipak_selected_terminal && $ppvenipak_selected_terminal.id == $terminal.terminal_id} selected="selected"{/if}>{if $terminal.display_name}{$terminal.display_name|escape:'html':'UTF-8'}{else}{$terminal.name|escape:'html':'UTF-8'}{/if}{if $terminal.address}, {$terminal.address|escape:'html':'UTF-8'}{/if}</option>
+                        {/foreach}
+                    </optgroup>
+                {/foreach}
+            </select>
+        </div>
+    {/if}
+
+    {* Terminal payload for checkout.js — already resolved server-side, so the
+       enhanced UI needs no AJAX round trip to draw itself. *}
+    <script type="application/json" class="js-ppvenipak-terminals">{$ppvenipak_terminals_json nofilter}</script>
 
     {* Map container *}
     <div class="ppvenipak-pickup__map-container js-ppvenipak-map-wrap" {if $ppvenipak_selected_terminal}style="display:none"{/if}>

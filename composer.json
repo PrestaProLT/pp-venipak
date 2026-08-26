@@ -29,6 +29,7 @@
     ],
     "config": {
         "prepend-autoloader": false,
-        "sort-packages": true
+        "sort-packages": true,
+        "autoloader-suffix": "PPVenipak100"
     }
 }
