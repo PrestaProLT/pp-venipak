@@ -32,6 +32,7 @@ class PPVenipak extends AbstractPPCarrier
         'displayCarrierExtraContent',
         'displayAdminOrderMainBottom',
         'actionValidateOrder',
+        'actionValidateStepComplete',
         'actionObjectOrderUpdateAfter',
         'actionPresentPaymentOptions',
         'displayBackOfficeHeader',
@@ -41,7 +42,7 @@ class PPVenipak extends AbstractPPCarrier
     {
         $this->name = 'ppvenipak';
         $this->tab = 'shipping_logistics';
-        $this->version = '1.0.17';
+        $this->version = '1.0.18';
         $this->author = 'PrestaPro';
         $this->author_uri = 'https://prestapro.lt/modules/ppvenipak';
         $this->need_instance = 0;
